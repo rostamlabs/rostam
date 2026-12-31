@@ -323,8 +323,9 @@ type hnsw struct {
 	// tests can override to control aging deterministically.
 	now func() int64
 
-	bucket    *tokenBucket // nil = no rate limit
-	bytesUsed int64        // running byte estimate; guarded by mu
+	bucket    *tokenBucket  // nil = no rate limit
+	bytesUsed int64         // running byte estimate; guarded by mu
+	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
 
 	searchLat latencyHistogram // per-Search wall time
 	insertLat latencyHistogram // per-Insert wall time
@@ -1903,6 +1904,8 @@ func (h *hnsw) replaceInsert(id uint64, vec []float32, ttl time.Duration, meta M
 	return h.insertBody(id, vec, ttl, meta, sparse, keyTTLMs, cas, stamped, nowMs, true)
 }
 
+func (h *hnsw) lostReplaces() uint64 { return h.lostRepl.Load() }
+
 // insertBody is the shared implementation of Insert/InsertAt. When stamped it uses
 // nowMs for EVERY clock-dependent decision in this op (CAS liveness, per-key and
 // point deadline stamping, dead-slot reclaim, graph-traversal admission); when
@@ -2164,9 +2167,12 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 	// replaceInsert): the old point is removed exactly as a Delete followed by
 	// this reclaim would remove it, but only past every rejection below, so a
 	// refused replace leaves it in place.
-	reclaimSlot, reclaiming := uint32(0), false
-	if old, ok := h.arena.Slot(id); ok && (replaceLive || h.tombstoned[old] || h.isExpiredAt(old, now)) {
-		reclaimSlot, reclaiming = old, true
+	reclaimSlot, reclaiming, replacing := uint32(0), false, false
+	if old, ok := h.arena.Slot(id); ok {
+		live := !h.tombstoned[old] && !h.isExpiredAt(old, now)
+		if replaceLive || !live {
+			reclaimSlot, reclaiming, replacing = old, true, live
+		}
 	}
 
 	// Quota: vector count.
@@ -2261,6 +2267,15 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 	if err != nil {
 		return 0, err
 	}
+	h.bytesUsed += insertBytes // before anything that can fail: Reclaim releases it
+	// From here on a failure (an error or a panic) is reported to the caller as a
+	// failed insert, so it must not leave the point behind.
+	placed, linked := false, false
+	defer func() {
+		if !placed {
+			h.discardSlotLocked(slot, linked, replacing)
+		}
+	}()
 	// Per-point version: a fresh insert is version 1 (the arena cleared the slot's
 	// version to 0 on reuse / append), UNLESS setVersion is given (WAL replay /
 	// reshard copy → restore the exact version verbatim, NOT 1).
@@ -2308,7 +2323,6 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 			h.bm25.add(slot, h.analyzeCounts(content))
 		}
 	}
-	h.bytesUsed += insertBytes
 	level := h.assignLevel()
 	nd := &node{
 		slot:  slot,
@@ -2366,6 +2380,7 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 		nd.staleLevel0 = false
 		h.entryPoint = slot
 		h.maxLevel = level
+		placed = true
 		return version, nil
 	}
 
@@ -2374,7 +2389,7 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 	// evaluated here, in the serial placement section, so "which insert trips the
 	// threshold" is decided inside the one critical section that is strictly
 	// ordered across replicas.
-	t := linkTask{nd: nd, stored: stored, level: level, now: now}
+	t := linkTask{nd: nd, stored: stored, level: level, now: now, replacing: replacing}
 
 	// Allocate the link stripes BEFORE either branch. Both link, and linkNode
 	// locks a stripe unconditionally — for its own forward write and for every
@@ -2414,18 +2429,12 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 		// READS here on their unsynchronized path. The neighbor WRITES still take
 		// their stripe — linkNode always does, uncontended in this case — which is
 		// why the stripe array must already exist above.
-		s := getLayerScratch()
 		func() {
-			linked := false
-			defer func() {
-				if !linked {
-					h.discardPlacedLocked(nd) // see runLink
-				}
-			}()
+			s := getLayerScratch()
+			defer layerScratchPool.Put(s)
 			h.linkNode(s, nd, stored, level, now)
-			linked = true
 		}()
-		layerScratchPool.Put(s)
+		linked = true
 		// Order matters and is unchanged: the node is fully linked on EXACT floats
 		// BEFORE training, which may re-encode every slot and, under PQDropVecs,
 		// release the very floats the link phase reads. NEVER spawn a goroutine
@@ -2447,6 +2456,7 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 			}
 		}
 		// `out` stays zero: nothing is deferred, so runLink is a no-op.
+		placed = true
 		return version, nil
 	}
 
@@ -2465,6 +2475,7 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 	nd.unlinked.Store(!nd.staleLevel0)
 	t.linking = true
 	*out = t
+	placed = true
 	return version, nil
 }
 
@@ -2483,7 +2494,8 @@ type linkTask struct {
 	level  int
 	now    uint64
 
-	linking bool
+	linking   bool
+	replacing bool // the insert freed a live point to place this one
 }
 
 // runLink executes the deferred half of an insert: the graph link phase, under
@@ -2512,23 +2524,41 @@ func (h *hnsw) runLink(t *linkTask) {
 		if !linked {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			h.discardPlacedLocked(t.nd)
+			if h.nodeAt(t.nd.slot) == t.nd { // else the slot has gone to another node
+				h.discardSlotLocked(t.nd.slot, false, t.replacing)
+			}
 		}
 	}()
 	h.linkRead(t)
 	linked = true
 }
 
-// discardPlacedLocked tombstones a node whose link phase did not finish, as
-// Delete would, unless its slot has since gone to another node. Must hold h.mu
-// (write).
-func (h *hnsw) discardPlacedLocked(nd *node) {
-	if h.nodeAt(nd.slot) != nd {
+// discardSlotLocked tombstones the point of an insert that failed after taking
+// slot, as Delete would. Unless its link phase finished (linked), the node is
+// also hidden (node.unlinked): it is only partly in the graph, and an election
+// could otherwise make it the entry point. A finished one stays visible, since
+// it may already be the entry point. replacing says the insert freed a live
+// point first, which is now lost. Must hold h.mu (write).
+func (h *hnsw) discardSlotLocked(slot uint32, linked, replacing bool) {
+	if replacing {
+		h.lostRepl.Add(1)
+	}
+	// The insert may have failed before the graph covered its slot, which Reclaim
+	// and a save both rely on. A graph that cannot grow is unusable, as in setNode.
+	if !h.arena.poisoned.Load() {
+		if err := h.ensureGraphSlot(slot); err != nil {
+			h.arena.poisoned.Store(true)
+		}
+	}
+	if int(slot) >= len(h.nodes) {
 		return
 	}
-	h.arena.SetExpires(nd.slot, 0)
-	h.arena.SetKeyExpires(nd.slot, nil)
-	h.tombstoned[nd.slot] = true
+	if nd := h.nodes[slot]; nd != nil && !linked {
+		nd.unlinked.Store(true)
+	}
+	h.arena.SetExpires(slot, 0)
+	h.arena.SetKeyExpires(slot, nil)
+	h.tombstoned[slot] = true
 	h.idSetVersion++
 	h.bumpData()
 }

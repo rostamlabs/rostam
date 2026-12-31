@@ -184,6 +184,15 @@ func openWAL(path string, noSync bool) (*wal, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The log's own fsyncs do not cover its directory entry, which power loss can
+	// drop along with every write acknowledged since. Synced on every open, not
+	// only on creation: an earlier process may have died between the two.
+	if !noSync {
+		if err := syncDirf(filepath.Dir(path)); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("vector: fsync dir %s: %w", filepath.Dir(path), err)
+		}
+	}
 	w := &wal{f: f, noSync: noSync}
 	w.cond = sync.NewCond(&w.syncMu)
 	return w, nil

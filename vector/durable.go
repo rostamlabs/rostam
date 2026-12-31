@@ -85,9 +85,11 @@ func (s *CollectionStore) warnDurableNotApplied(canonical, kind string) {
 }
 
 // durableConfig returns cfg with the durable mode applied when canonical is a
-// listed dense collection: write-ahead log on and fsynced, no mmap
-// instant-restart (the two are mutually exclusive). Applied before the config is
-// validated and before the manifest is written.
+// listed dense collection: write-ahead log on and fsynced, held in RAM with no
+// mmap instant-restart (the two are mutually exclusive). The mapped file paths
+// are cleared too: a config taken from a backup names the files of the store it
+// was made in. Applied before the config is validated and before the manifest is
+// written.
 func (s *CollectionStore) durableConfig(canonical string, cfg Config) Config {
 	if !s.isDurable(canonical) || len(cfg.NamedVectors) > 0 {
 		return cfg
@@ -95,6 +97,9 @@ func (s *CollectionStore) durableConfig(canonical string, cfg Config) Config {
 	cfg.WAL = true
 	cfg.Persistent = false
 	cfg.WALNoSync = false
+	cfg.QuantStorage = QuantInRAM
+	cfg.MmapPath = ""
+	cfg.GraphMmapPath = ""
 	return cfg
 }
 
@@ -166,20 +171,24 @@ func (s *CollectionStore) CheckpointDurable() error {
 }
 
 // syncDurableWAL is run at open for a listed collection whose manifest already
-// says WAL: the returned config, which the log is opened with, syncs. It
-// reports whether the manifest asked for an unsynced log; the caller rewrites
+// says WAL: the returned config, which the log is opened with, syncs and names no
+// mapped files (see durableConfig: they may belong to another store). It
+// reports whether the manifest said otherwise; the caller rewrites
 // it (rewriteSyncedManifest) only once the collection has loaded, so an open
 // that refuses leaves the manifest as it found it.
 func syncDurableWAL(cfg Config) (Config, bool) {
-	if !cfg.WALNoSync {
+	if !cfg.WALNoSync && cfg.QuantStorage == QuantInRAM && cfg.MmapPath == "" && cfg.GraphMmapPath == "" {
 		return cfg, false
 	}
 	cfg.WALNoSync = false
+	cfg.QuantStorage = QuantInRAM
+	cfg.MmapPath = ""
+	cfg.GraphMmapPath = ""
 	return cfg, true
 }
 
-// rewriteSyncedManifest rewrites a listed collection's manifest to a synced
-// log. A failure only warns: the log syncs regardless.
+// rewriteSyncedManifest rewrites a listed collection's manifest to the config
+// syncDurableWAL returned. A failure only warns: every open applies it again.
 func rewriteSyncedManifest(canonical string, cfg Config, cfgPath string) {
 	if err := writeConfig(cfgPath, cfg); err != nil {
 		slog.Warn("vector: rewriting a durable collection's manifest to a synced log failed; its log syncs anyway",

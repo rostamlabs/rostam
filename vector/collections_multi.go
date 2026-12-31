@@ -172,6 +172,7 @@ func (s *CollectionStore) CreateMultiVector(name string, cfg MultiVectorConfig) 
 		w, werr := openWAL(walPath, cfg.WALNoSync)
 		if werr != nil {
 			_ = idx.Close()
+			_ = os.Remove(cfgPath) // as above
 			return werr
 		}
 		idx.wal = w

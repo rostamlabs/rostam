@@ -30,11 +30,15 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   sidecar did not have, and later inserts or searches could fail with an internal
   error (`index out of range`). The open now detects such links, warns, and
   rebuilds the graph from the stored vectors, which takes longer than a normal
-  open. Points added since the last save are still lost: only a write-ahead log
-  keeps them. An insert that panics while linking no longer leaves its point
-  behind; on a collection with a write-ahead log, if the panic lost the
-  point being replaced, the collection refuses writes until a restart, which
+  open. A rebuild that is interrupted is done again at the next open; if it
+  cannot be recorded on disk, the open fails and leaves the graph as it was.
+  Points added since the last save are still lost: only a write-ahead log
+  keeps them. An insert that fails late, while linking or training, no longer
+  leaves its point behind; on a collection with a write-ahead log, if that lost
+  the point being replaced, the collection refuses writes until a restart, which
   restores it.
+- **A synced write-ahead log syncs its directory when opened**, so power loss
+  cannot drop a new log file from it. An open or create fails if that sync does.
 - **`-durable-collections` and `DirectConfig.DurableCollections`.** A
   single-node server, or an embedded store, can name dense vector collections to
   run with a write-ahead log, synced before each write is acknowledged. A bulk
@@ -44,7 +48,8 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   own checkpoint. If that `BuildStaged` checkpoint fails, or the build on an
   empty listed collection fails or panics after placing points, the collection
   refuses writes until a restart, and the build may be missing after it. This
-  covers a listed collection created or restored while listed, an existing
+  covers a listed collection created or restored while listed (it is held in
+  RAM, whatever mapped files its config or backup names), an existing
   `Persistent` one (converted at startup; if that fails it keeps its old form,
   with a warning, and each later start tries again) and one that already has a
   log. A listed collection that already exists with neither `Persistent` nor a log

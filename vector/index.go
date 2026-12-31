@@ -472,6 +472,10 @@ type VectorIndex interface {
 	// ONE insert record, so a crash can never leave the old point deleted and the
 	// new one missing.
 	replaceInsert(id uint64, vec []float32, ttl time.Duration, meta Metadata, sparse *SparseVector, keyTTLMs map[string]int64, cas CASCond, stamped bool, nowMs uint64) (version uint64, keyExpires map[string]uint64, err error)
+	// lostReplaces counts the replaces that failed, by error or panic, after the
+	// LIVE point they were replacing was already freed: that point is gone and the
+	// new one was discarded. A refused replace never counts.
+	lostReplaces() uint64
 	// restoreReplace is RestoreInsert that also accepts a LIVE id, replacing its
 	// point in one critical section — how a dense insert record is replayed.
 	restoreReplace(id uint64, vec []float32, ttl time.Duration, meta Metadata, sparse *SparseVector, keyExpires map[string]uint64, version uint64) error

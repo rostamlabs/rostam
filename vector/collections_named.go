@@ -130,6 +130,7 @@ func (s *CollectionStore) CreateNamedConfig(name string, cfg NamedConfig) error 
 		w, werr := openWAL(walPath, cfg.WALNoSync)
 		if werr != nil {
 			_ = nc.Close()
+			_ = os.Remove(cfgPath) // as above
 			return werr
 		}
 		nc.wal = w

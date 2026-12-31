@@ -153,6 +153,7 @@ type ivf struct {
 	now       func() int64
 	bucket    *tokenBucket
 	bytesUsed int64
+	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
 
 	searchLat latencyHistogram
 	insertLat latencyHistogram
@@ -544,6 +545,8 @@ func (ix *ivf) RestoreInsert(id uint64, vec []float32, ttl time.Duration, meta M
 	return ix.restoreInsertBody(id, vec, ttl, meta, sparse, keyExpires, version, false, 0, false)
 }
 
+func (ix *ivf) lostReplaces() uint64 { return ix.lostRepl.Load() }
+
 // restoreReplace mirrors hnsw.restoreReplace: RestoreInsert that replaces a LIVE
 // id (the replay of a dense insert record).
 func (ix *ivf) restoreReplace(id uint64, vec []float32, ttl time.Duration, meta Metadata, sparse *SparseVector, keyExpires map[string]uint64, version uint64) error {
@@ -622,9 +625,12 @@ func (ix *ivf) insertLockedAt(id uint64, stored []float32, ttl time.Duration, me
 	//
 	// replaceLive extends the reclaim to a LIVE slot (an atomic replace, see
 	// replaceInsert), still only past every rejection.
-	reclaimSlot, reclaiming := uint32(0), false
-	if old, ok := ix.arena.Slot(id); ok && (replaceLive || ix.tombstoned[old] || ix.isExpiredAt(old, now)) {
-		reclaimSlot, reclaiming = old, true
+	reclaimSlot, reclaiming, replacing := uint32(0), false, false
+	if old, ok := ix.arena.Slot(id); ok {
+		live := !ix.tombstoned[old] && !ix.isExpiredAt(old, now)
+		if replaceLive || !live {
+			reclaimSlot, reclaiming, replacing = old, true, live
+		}
 	}
 
 	liveAfterReclaim := int64(ix.arena.Size())
@@ -667,6 +673,22 @@ func (ix *ivf) insertLockedAt(id uint64, stored []float32, ttl time.Duration, me
 	if err != nil {
 		return 0, err
 	}
+	ix.bytesUsed += insertBytes // before anything that can fail: Reclaim releases it
+	// A panic from here on fails the insert, so it must not leave the point
+	// behind: tombstone it, as Delete would.
+	placed := false
+	defer func() {
+		if !placed {
+			ix.arena.SetExpires(slot, 0)
+			ix.arena.SetKeyExpires(slot, nil)
+			ix.tombstoned[slot] = true
+			ix.idSetVersion++
+			ix.bumpData()
+			if replacing {
+				ix.lostRepl.Add(1)
+			}
+		}
+	}()
 	version := uint64(1)
 	if setVersion != 0 {
 		version = setVersion
@@ -691,7 +713,6 @@ func (ix *ivf) insertLockedAt(id uint64, stored []float32, ttl time.Duration, me
 		ix.arena.SetSparse(slot, sparse)
 		ix.sparseIdx.add(slot, *sparse)
 	}
-	ix.bytesUsed += insertBytes
 	ix.insertOps.Add(1)
 
 	// Incremental list assignment: only when trained. A reused slot may already
@@ -729,6 +750,7 @@ func (ix *ivf) insertLockedAt(id uint64, stored []float32, ttl time.Duration, me
 		// is `trained`, so subsequent inserts assign to existing cells (no auto-retrain).
 		ix.autoTrainLocked()
 	}
+	placed = true
 	return version, nil
 }
 

@@ -330,3 +330,245 @@ func TestDurableReplacePanicKeepsOldPoint(t *testing.T) {
 		t.Errorf("after reopen: %d points, id %d = %q; want 20, \"old\"", len(got), id, got[id])
 	}
 }
+
+// TestPersistOpenRebuildInterrupted: a rebuild rewrites the mapped level-0 rows,
+// so a stop before its save must leave a sidecar that makes the next open
+// rebuild again, not one whose old list lengths are read over the new rows.
+func TestPersistOpenRebuildInterrupted(t *testing.T) {
+	const saved, later, dim = 200, 40, 32
+	live, dead := t.TempDir(), t.TempDir()
+	cfg := Config{
+		Dim: dim, Metric: Cosine, M: 8, EfConstruction: 200, EfSearch: 64, Seed: 1,
+		Quant: QuantSQ8, QuantStorage: QuantMmap,
+		MmapPath: filepath.Join(live, "vecs"), GraphMmapPath: filepath.Join(live, "graph"),
+	}
+	vecs := unitVecs(11, saved+later, dim)
+	h, err := newHNSW(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	for i := range vecs {
+		if i == saved {
+			if err := h.SavePersist(filepath.Join(live, "meta")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := h.Insert(uint64(i+1), vecs[i], 0, nil, nil, nil, CASCond{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"vecs", "graph", "meta"} {
+		copyTestFile(t, filepath.Join(live, f), filepath.Join(dead, f))
+	}
+	cfg.MmapPath, cfg.GraphMmapPath = filepath.Join(dead, "vecs"), filepath.Join(dead, "graph")
+	meta, metaMid := filepath.Join(dead, "meta"), filepath.Join(dead, "meta.mid")
+	prev := syncDirf
+	defer func() { syncDirf = prev }()
+
+	// A rebuild that cannot record itself must not touch the rows.
+	before, err := os.ReadFile(cfg.GraphMmapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncDirf = func(string) error { return errInjectedDirSync }
+	if h2, err := openPersist(cfg, meta); !errors.Is(err, errInjectedDirSync) {
+		if err == nil {
+			_ = h2.Close()
+		}
+		t.Fatalf("open with a failing first save: err = %v, want the injected one", err)
+	}
+	if after, err := os.ReadFile(cfg.GraphMmapPath); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("the rows changed although the rebuild was not recorded (read err %v)", err)
+	}
+
+	// A stop after the rows were rewritten, before the final save: the sidecar of
+	// the first save beside the rebuilt graph.
+	syncDirf = func(dir string) error {
+		if !fileExists(metaMid) {
+			copyTestFile(t, meta, metaMid)
+		}
+		return prev(dir)
+	}
+	h2, err := openPersist(cfg, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	syncDirf = prev
+	copyTestFile(t, metaMid, meta)
+
+	h3, err := openPersist(cfg, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h3.Close() }()
+	for i := 0; i < saved; i++ {
+		res, err := h3.Search(vecs[i], 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res) != 1 || res[0].ID != uint64(i+1) {
+			t.Errorf("id %d is not found after an interrupted rebuild: %v", i+1, res)
+		}
+	}
+}
+
+// TestFailedLinkIsNotElected: a node whose link phase panicked is not part of
+// the graph, so no later election may make it the entry point.
+func TestFailedLinkIsNotElected(t *testing.T) {
+	const n, dim = 100, 16
+	vecs := unitVecs(3, n+1, dim)
+	for _, tc := range []struct {
+		name string
+		set  func(*Config)
+	}{
+		{"insert", func(*Config) {}},
+		{"auto-train", func(c *Config) { c.Quant = QuantSQ; c.IVFTrainThreshold = n + 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Dim: dim, Metric: Cosine, M: 8, EfConstruction: 100, EfSearch: 64, Seed: 1}
+			tc.set(&cfg)
+			h, err := newHNSW(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = h.Close() }()
+			for i := 0; i < n; i++ {
+				if _, _, err := h.Insert(uint64(i+1), vecs[i], 0, nil, nil, nil, CASCond{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ep, top := h.nodes[h.entryPoint], h.maxLevel
+			good := h.nbrsAt(ep, 0)[0]
+			h.nbrsAt(ep, 0)[0] = 1 << 20
+			h.mL = 1000 // the failed node gets the highest level, which an election prefers
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Fatal("insert over a damaged link did not panic")
+					}
+				}()
+				_, _, _ = h.Insert(n+1, vecs[n], 0, nil, nil, nil, CASCond{})
+			}()
+			h.nbrsAt(ep, 0)[0] = good
+			slot, _ := h.arena.Slot(n + 1)
+			if h.nodes[slot].level <= top {
+				t.Fatalf("the failed node has level %d, not above %d: the test proves nothing", h.nodes[slot].level, top)
+			}
+			h.electEntryPoint()
+			if h.entryPoint == slot {
+				t.Error("the failed node was elected entry point")
+			}
+		})
+	}
+}
+
+// TestDurableReplaceFailsAfterPlacing: a replace that fails once the new point is
+// in place has already freed the old one. Neither may be served, and the log must
+// refuse to go on, so that a reopen brings the old point back.
+func TestDurableReplaceFailsAfterPlacing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		set     func(*Config)
+		breakIt func(VectorIndex)
+	}{
+		{"hnsw training error", func(c *Config) { c.Quant = QuantPQ; c.QuantPQM = 4 }, func(ix VectorIndex) {
+			h := ix.(*hnsw)
+			h.cfg.QuantPQM = 5 // does not divide the dimension
+			h.cfg.IVFTrainThreshold = 2
+		}},
+		{"ivf assignment panic", func(c *Config) {
+			c.IndexType, c.Quant, c.RescoreFactor, c.FullText = IndexIVF, QuantNone, 0, nil
+			c.IVFNlist, c.IVFTrainThreshold = 2, 10
+		}, func(ix VectorIndex) { ix.(*ivf).lists = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cs := openDurable(t, dir, "mem")
+			cfg := durablePersistentCfg()
+			tc.set(&cfg)
+			if err := cs.CreateCollection("mem", cfg); err != nil {
+				t.Fatal(err)
+			}
+			c, ok := cs.Acquire("mem")
+			if !ok {
+				t.Fatal("no collection")
+			}
+			for i := 1; i <= 20; i++ {
+				if err := c.Upsert(uint64(i), durableVec(i), "old", 0, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.breakIt(c.idx)
+			failed := false
+			func() {
+				defer func() { failed = recover() != nil || failed }()
+				failed = c.Upsert(7, durableVec(50), "new", 0, nil, nil) != nil
+			}()
+			if !failed {
+				t.Fatal("the replace did not fail")
+			}
+			if c.Exists(7) {
+				t.Error("the failed replace is served")
+			}
+			if err := c.Upsert(100, durableVec(3), "x", 0, nil, nil); !errors.Is(err, ErrWALPoisoned) {
+				t.Errorf("write after the failed replace: err = %v, want ErrWALPoisoned", err)
+			}
+			c.Release()
+			_ = cs.Close()
+
+			cs = openDurable(t, dir, "mem")
+			defer func() { _ = cs.Close() }()
+			if got := pointsOf(t, cs, "mem"); got[7] != "old" || len(got) != 20 {
+				t.Errorf("after reopen: %d points, id 7 = %q; want 20, \"old\"", len(got), got[7])
+			}
+		})
+	}
+}
+
+// TestInsertPanicBeforeGraphCoversSlot: a panic between taking a new arena slot
+// and placing its node leaves no point either, and Reclaim can free the slot.
+func TestInsertPanicBeforeGraphCoversSlot(t *testing.T) {
+	const n, dim = 20, 16
+	vecs := unitVecs(3, n+1, dim)
+	h, err := newHNSW(Config{Dim: dim, Metric: Cosine, M: 8, EfConstruction: 100, EfSearch: 64, Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	for i := 0; i < n; i++ {
+		if _, _, err := h.Insert(uint64(i+1), vecs[i], 0, nil, nil, nil, CASCond{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sparse := &SparseVector{Indices: []uint32{1}, Values: []float32{1}}
+	good := h.sparseIdx
+	h.sparseIdx = nil
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the insert did not panic")
+			}
+		}()
+		_, _, _ = h.Insert(n+1, vecs[n], 0, nil, sparse, nil, CASCond{})
+	}()
+	h.sparseIdx = good
+	if h.Exists(n+1) || h.Stats().Size != n {
+		t.Errorf("the failed insert left its point: size = %d, want %d", h.Stats().Size, n)
+	}
+	if len(h.level0) < h.arena.Capacity()*h.m0 {
+		t.Errorf("the graph holds %d edges for %d slots of %d: a save would not reopen", len(h.level0), h.arena.Capacity(), h.m0)
+	}
+	if got := h.Reclaim(); got != 1 {
+		t.Errorf("reclaimed %d slots, want 1", got)
+	}
+	if want := estimateInsertBytes(dim, h.cfg.M) * n; h.bytesUsed != want {
+		t.Errorf("bytes used = %d after the failed insert was reclaimed, want %d", h.bytesUsed, want)
+	}
+	if _, _, err := h.Insert(n+1, vecs[n], 0, nil, sparse, nil, CASCond{}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+}

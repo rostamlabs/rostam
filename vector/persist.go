@@ -978,23 +978,49 @@ func openPersist(cfg Config, metaPath string) (*hnsw, error) {
 	// directly, bypassing SetExpires/SetKeyExpires's incremental deadline-count
 	// maintenance (the TTL sweep's fast-path gate) — recompute once, in bulk.
 	h.arena.RecomputeDeadlineCounts()
-	if h.graphPastSidecar() {
-		if h.arena.vecsDropped {
-			_ = h.Close()
-			return nil, ErrPersistFormat // no vectors to relink from
-		}
-		slog.Warn("vector: the mapped graph links to slots its sidecar does not have, left by an unclean stop; rebuilding the graph from the stored vectors. Any points added after the last save are lost",
+	past := h.graphPastSidecar()
+	if past && h.arena.vecsDropped {
+		_ = h.Close()
+		return nil, ErrPersistFormat // no vectors to relink from
+	}
+	if past || (h.edgeless() && !h.arena.vecsDropped) {
+		slog.Warn("vector: the mapped graph does not match its sidecar, left by an unclean stop; rebuilding the graph from the stored vectors. Any points added after the last save are lost",
 			"graph", cfg.GraphMmapPath, "slots", n)
-		h.relinkAll()
-		// The edges just written belong to new list lengths and upper levels, so
-		// the sidecar has to follow them, or the next unclean stop pairs them with
-		// the old ones.
+		// The rebuild rewrites the mapped rows, which the saved list lengths and
+		// upper levels then no longer describe. So a sidecar with no edges at all
+		// is saved first: until the rebuilt graph is saved, every open finds it
+		// (see edgeless) and rebuilds again. If it cannot be saved the rows are
+		// still untouched, and the open fails.
+		h.clearEdges()
 		if err := h.SavePersist(metaPath); err != nil {
-			slog.Warn("vector: saving a rebuilt graph failed; it is saved at the next flush",
+			_ = h.Close()
+			return nil, fmt.Errorf("vector: recording the rebuild of %s: %w", cfg.GraphMmapPath, err)
+		}
+		h.relinkAll()
+		if err := h.SavePersist(metaPath); err != nil {
+			slog.Warn("vector: saving a rebuilt graph failed; it is saved at the next flush, or rebuilt again at the next open",
 				"sidecar", metaPath, "err", err)
 		}
 	}
 	return h, nil
+}
+
+// edgeless reports whether the index holds several nodes and not one edge, as
+// the sidecar of an unfinished rebuild says (see openPersist).
+func (h *hnsw) edgeless() bool {
+	nodes := 0
+	for _, nd := range h.nodes {
+		if nd == nil {
+			continue
+		}
+		nodes++
+		for lc := 0; lc <= nd.level; lc++ {
+			if h.nbrLen(nd, lc) > 0 {
+				return false
+			}
+		}
+	}
+	return nodes > 1
 }
 
 // graphPastSidecar reports whether any node links to a slot the sidecar does not
@@ -1019,17 +1045,21 @@ func (h *hnsw) graphPastSidecar() bool {
 	return false
 }
 
-// relinkAll discards every edge and links all nodes again from their stored
-// vectors, keeping slots, levels and the entry point. The entry point is the
-// anchor: it already has the top level (and is the medoid for Vamana). Only for
-// an index nobody else can reach yet.
-func (h *hnsw) relinkAll() {
+// clearEdges discards every edge, leaving the mapped level-0 rows as they are.
+func (h *hnsw) clearEdges() {
 	clear(h.level0Len)
 	for _, nd := range h.nodes {
 		if nd != nil {
 			nd.upper = makeUpper(nd.level)
 		}
 	}
+}
+
+// relinkAll links all nodes of an index with no edges (see clearEdges) from
+// their stored vectors, keeping slots, levels and the entry point. The entry
+// point is the anchor: it already has the top level (and is the medoid for
+// Vamana). Only for an index nobody else can reach yet.
+func (h *hnsw) relinkAll() {
 	h.ensureLinkStripes()
 	s := getLayerScratch()
 	defer layerScratchPool.Put(s)

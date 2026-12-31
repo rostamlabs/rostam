@@ -1009,17 +1009,17 @@ func (c *Collection) upsertLogged(id uint64, vec []float32, content string, ttl 
 			return 0, 0, err
 		}
 		m := withContent(meta, content)
-		// A panic in apply can have freed the point it was replacing, with no
-		// record in the log. Poison the log then, so that no checkpoint makes that
-		// permanent and a reopen restores the old point.
-		existed, returned := c.idx.Exists(id), false
+		// An apply that fails late, by error or panic, has freed the point it was
+		// replacing, with no record in the log. Poison the log then, so that no
+		// checkpoint makes that permanent and a reopen restores the old point. The
+		// index counts these, since the id being gone could also be its TTL.
+		lost := c.idx.lostReplaces()
 		defer func() {
-			if !returned && existed && !c.idx.Exists(id) {
+			if c.idx.lostReplaces() != lost {
 				c.wal.poisoned.Store(true)
 			}
 		}()
 		version, keyExpires, err := apply(m)
-		returned = true
 		if err != nil {
 			return 0, 0, err
 		}
