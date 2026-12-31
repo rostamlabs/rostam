@@ -327,6 +327,8 @@ type hnsw struct {
 	bytesUsed int64         // running byte estimate; guarded by mu
 	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
 
+	vecDropHeld bool // see holdVecDrop; guarded by mu
+
 	searchLat latencyHistogram // per-Search wall time
 	insertLat latencyHistogram // per-Insert wall time
 
@@ -961,10 +963,25 @@ func (h *hnsw) autoTrainLockedPQ(now uint64) error {
 	// Float-drop: mirror BuildConcurrent's guard. After train the codec is trained
 	// (pqUntrained() false) and every slot encoded; release the resident floats so
 	// only the M-byte codes stay in RAM. PQDropVecs=false ⇒ no-op (byte-identical).
-	if h.cfg.PQDropVecs && !h.pqUntrained() {
+	h.dropVecsLocked()
+	return nil
+}
+
+// dropVecsLocked releases the float vectors of a trained PQDropVecs index, unless
+// a replay holds them (holdVecDrop). Must hold h.mu (write).
+func (h *hnsw) dropVecsLocked() {
+	if h.cfg.PQDropVecs && !h.vecDropHeld && !h.pqUntrained() && !h.vecsDropped() {
 		h.arena.dropVecs()
 	}
-	return nil
+}
+
+// holdVecDrop makes auto-training keep the float vectors while a log is
+// replayed; releasing the hold drops them if they are due.
+func (h *hnsw) holdVecDrop(hold bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.vecDropHeld = hold
+	h.dropVecsLocked()
 }
 
 // vecsDropped reports whether the resident float32 vectors have been released

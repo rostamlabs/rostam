@@ -39,6 +39,10 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   leaves its point behind; on a collection with a write-ahead log, if that lost
   the point being replaced, the collection refuses writes until a restart, which
   restores it.
+- **A log replay no longer loses points of a `PQDropVecs` collection.** Such an
+  index takes no insert once it has dropped its float vectors, and a replay could
+  reach that state before the log's last insert, or start from a checkpoint
+  already in it, and then lost an acknowledged point without an error.
 - **A synced write-ahead log syncs its directory when opened**, so that a new
   log file's directory entry is on disk before a write is acknowledged. An open
   or create fails if that sync does. Windows has no directory sync, so nothing

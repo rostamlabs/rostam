@@ -1587,7 +1587,34 @@ func (c *Collection) payloadOpCAS(cas CASCond, op func(CASCond) (Metadata, map[s
 
 // replayWAL re-applies a WAL's records onto the (just-restored) index. Apply
 // errors are ignored — replay is meant to be idempotent on top of the checkpoint.
+//
+// An index that has dropped its float vectors (PQDropVecs) takes no insert, so
+// replay must not ask it to, or it loses the point. A checkpoint of a dropped
+// index was taken after its last insert, so it covers every record up to the last
+// insert in the log, and those are skipped. An index that is not dropped yet
+// keeps its vectors until the replay is over: the deletes replayed so far still
+// count toward the training threshold, where the running index may have reclaimed
+// them, so it could otherwise drop before the last insert.
 func (c *Collection) replayWAL(path string) error {
+	skip := 0 // records the checkpoint covers
+	if h, ok := c.idx.(*hnsw); ok {
+		if h.vecsDropped() {
+			n := 0
+			if err := replayWAL(path,
+				func(uint64, []float32, time.Duration, Metadata, *SparseVector, map[string]uint64, uint64) {
+					n++
+					skip = n
+				},
+				func(uint64) { n++ },
+				func(uint64, Metadata, map[string]uint64, uint64) { n++ },
+			); err != nil {
+				return err
+			}
+		}
+		h.holdVecDrop(true)
+		defer h.holdVecDrop(false)
+	}
+	covered := func() bool { skip--; return skip >= 0 }
 	return replayWAL(path,
 		// An insert record says "after this op the id holds this point": a logged
 		// upsert over a live id is ONE such record (see upsertLogged), so replay
@@ -1598,18 +1625,27 @@ func (c *Collection) replayWAL(path string) error {
 		// version is restored VERBATIM (NOT re-bumped); an old WAL record (no
 		// version block) replays version 0 → a fresh insert defaults to 1.
 		func(id uint64, vec []float32, ttl time.Duration, meta Metadata, sparse *SparseVector, keyExpires map[string]uint64, version uint64) {
+			if covered() {
+				return
+			}
 			// Restore the logged absolute per-key deadlines VERBATIM (NOT recomputed
 			// now+ttl) so pending key deadlines survive a crash time-stable.
 			_ = c.idx.restoreReplace(id, vec, ttl, meta, sparse, keyExpires, version)
 		},
-		func(id uint64) { _, _ = c.idx.Delete(id, CASCond{}) },
+		func(id uint64) {
+			if !covered() {
+				_, _ = c.idx.Delete(id, CASCond{})
+			}
+		},
 		// Replay a payload mutation by restoring the logged resulting payload AND
 		// its absolute per-key deadlines AND its version verbatim (RestorePayload
 		// reindexes the payload index and does NOT recompute now+ttl or re-bump, so
 		// pending key deadlines + the version survive a crash time-stable).
 		// Idempotent on top of the checkpoint.
 		func(id uint64, meta Metadata, keyExpires map[string]uint64, version uint64) {
-			_ = c.idx.RestorePayload(id, meta, keyExpires, version)
+			if !covered() {
+				_ = c.idx.RestorePayload(id, meta, keyExpires, version)
+			}
 		},
 	)
 }

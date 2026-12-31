@@ -5,6 +5,7 @@ package vector
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -218,5 +219,112 @@ func TestDurableOpenIgnoresForeignMmapPaths(t *testing.T) {
 	}
 	if m := manifestOf(t, dir, "mem"); m.MmapPath != "" || m.QuantStorage != QuantInRAM {
 		t.Errorf("the manifest still names it: %v %q", m.QuantStorage, m.MmapPath)
+	}
+}
+
+// TestReplayOverDroppedVectorsKeepsPoints: a stop after a checkpoint's snapshot
+// but before its log is emptied replays the whole log over that snapshot. Once
+// the index has dropped its vectors it takes no insert, so replaying a covered
+// delete and refusing the insert after it would lose an acknowledged point.
+func TestReplayOverDroppedVectorsKeepsPoints(t *testing.T) {
+	for _, drop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drop=%v", drop), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := Config{Dim: durableTestDim, Metric: Cosine, M: 16, EfConstruction: 64, EfSearch: 32, Seed: 1,
+				Quant: QuantPQ, QuantPQM: 2, PQDropVecs: drop, IVFTrainThreshold: 8}
+			cs := openDurable(t, dir, "mem")
+			if err := cs.CreateCollection("mem", cfg); err != nil {
+				t.Fatal(err)
+			}
+			c, ok := cs.Acquire("mem")
+			if !ok {
+				t.Fatal("no collection")
+			}
+			want := map[uint64]string{}
+			add := func(id uint64) {
+				t.Helper()
+				if err := c.Upsert(id, durableVec(int(id)), "doc", 0, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				want[id] = "doc"
+			}
+			add(1)
+			if !c.Delete(1) {
+				t.Fatal("nothing deleted")
+			}
+			for id := uint64(1); id <= 8; id++ {
+				add(id)
+			}
+			if got := c.idx.(*hnsw).vecsDropped(); got != drop {
+				t.Fatalf("vectors dropped = %v, want %v", got, drop)
+			}
+			if !c.Delete(5) { // after the last insert
+				t.Fatal("nothing deleted")
+			}
+			delete(want, 5)
+			covered, err := os.ReadFile(walPathOf(dir, "mem"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cs.CheckpointDurable(); err != nil {
+				t.Fatal(err)
+			}
+			c.Release()
+			if err := cs.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(walPathOf(dir, "mem"), covered, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cs = openDurable(t, dir, "mem")
+			defer func() { _ = cs.Close() }()
+			assertPoints(t, pointsOf(t, cs, "mem"), want)
+		})
+	}
+}
+
+// TestReplayDoesNotDropVectorsEarly: replay counts deleted points the running
+// index had already reclaimed, so it can reach the training threshold sooner.
+// Dropping the vectors there would refuse the acknowledged inserts that follow.
+func TestReplayDoesNotDropVectorsEarly(t *testing.T) {
+	dir, crashed := t.TempDir(), filepath.Join(t.TempDir(), "crashed")
+	cs := openDurable(t, dir, "mem")
+	defer func() { _ = cs.Close() }()
+	if err := cs.CreateCollection("mem", Config{Dim: durableTestDim, Metric: Cosine, M: 16, EfConstruction: 64, EfSearch: 32, Seed: 1,
+		Quant: QuantPQ, QuantPQM: 2, PQDropVecs: true, IVFTrainThreshold: 8}); err != nil {
+		t.Fatal(err)
+	}
+	c, ok := cs.Acquire("mem")
+	if !ok {
+		t.Fatal("no collection")
+	}
+	defer c.Release()
+	want := map[uint64]string{}
+	for id := uint64(1); id <= 9; id++ {
+		if id == 8 {
+			if !c.Delete(3) || c.idx.Reclaim() != 1 {
+				t.Fatal("nothing deleted and reclaimed")
+			}
+			delete(want, 3)
+		}
+		if err := c.Upsert(id, durableVec(int(id)), "doc", 0, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		want[id] = "doc"
+	}
+	if !c.idx.(*hnsw).vecsDropped() {
+		t.Fatal("the vectors were not dropped: the test proves nothing")
+	}
+	copyTree(t, dir, crashed)
+	cs2 := openDurable(t, crashed, "mem")
+	defer func() { _ = cs2.Close() }()
+	assertPoints(t, pointsOf(t, cs2, "mem"), want)
+	c2, ok := cs2.Acquire("mem")
+	if !ok {
+		t.Fatal("no collection")
+	}
+	defer c2.Release()
+	if !c2.idx.(*hnsw).vecsDropped() {
+		t.Error("the vectors are kept after the replay")
 	}
 }
