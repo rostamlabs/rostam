@@ -8,11 +8,11 @@
     "source": "github"
   },
   "websiteUrl": "https://docs.rostamlabs.com/rostam/server/mcp/",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/rostamlabs/rostam:0.7.0",
+      "identifier": "ghcr.io/rostamlabs/rostam:0.8.0",
       "runtimeHint": "docker",
       "runtimeArguments": [
         {

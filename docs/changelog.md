@@ -5,6 +5,8 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
 
 ## Unreleased
 
+## v0.8.0 — 2026-12-31
+
 - **Agent memory survives a crash.** In `rostam-server mcp` with a data
   directory and in the memory daemon, the memory collection now has a
   write-ahead log: a `remember` or `forget` that was acknowledged is still there
