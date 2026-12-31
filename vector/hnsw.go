@@ -2415,7 +2415,16 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 		// their stripe — linkNode always does, uncontended in this case — which is
 		// why the stripe array must already exist above.
 		s := getLayerScratch()
-		h.linkNode(s, nd, stored, level, now)
+		func() {
+			linked := false
+			defer func() {
+				if !linked {
+					h.discardPlacedLocked(nd) // see runLink
+				}
+			}()
+			h.linkNode(s, nd, stored, level, now)
+			linked = true
+		}()
 		layerScratchPool.Put(s)
 		// Order matters and is unchanged: the node is fully linked on EXACT floats
 		// BEFORE training, which may re-encode every slot and, under PQDropVecs,
@@ -2490,10 +2499,38 @@ type linkTask struct {
 // never reaches this function: placement links and trains it inline, under the
 // write lock it already holds, precisely so no wall-clock mutator can land
 // between the decision and the sample it trains on. See placeLockedAt.
+//
+// If the link phase panics (a damaged graph), the insert is reported as failed,
+// so its point is tombstoned before the panic continues. The slot stays in the
+// arena until Reclaim, which also prunes any back-edges already written to it.
 func (h *hnsw) runLink(t *linkTask) {
-	if t.linking {
-		h.linkRead(t)
+	if !t.linking {
+		return
 	}
+	linked := false
+	defer func() {
+		if !linked {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.discardPlacedLocked(t.nd)
+		}
+	}()
+	h.linkRead(t)
+	linked = true
+}
+
+// discardPlacedLocked tombstones a node whose link phase did not finish, as
+// Delete would, unless its slot has since gone to another node. Must hold h.mu
+// (write).
+func (h *hnsw) discardPlacedLocked(nd *node) {
+	if h.nodeAt(nd.slot) != nd {
+		return
+	}
+	h.arena.SetExpires(nd.slot, 0)
+	h.arena.SetKeyExpires(nd.slot, nil)
+	h.tombstoned[nd.slot] = true
+	h.idSetVersion++
+	h.bumpData()
 }
 
 // linkRead runs one link phase under the read lock. Split out from runLink so

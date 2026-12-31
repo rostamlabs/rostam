@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/rand"
 	"os"
@@ -977,7 +978,66 @@ func openPersist(cfg Config, metaPath string) (*hnsw, error) {
 	// directly, bypassing SetExpires/SetKeyExpires's incremental deadline-count
 	// maintenance (the TTL sweep's fast-path gate) — recompute once, in bulk.
 	h.arena.RecomputeDeadlineCounts()
+	if h.graphPastSidecar() {
+		if h.arena.vecsDropped {
+			_ = h.Close()
+			return nil, ErrPersistFormat // no vectors to relink from
+		}
+		slog.Warn("vector: the mapped graph links to slots its sidecar does not have, left by an unclean stop; rebuilding the graph from the stored vectors. Any points added after the last save are lost",
+			"graph", cfg.GraphMmapPath, "slots", n)
+		h.relinkAll()
+		// The edges just written belong to new list lengths and upper levels, so
+		// the sidecar has to follow them, or the next unclean stop pairs them with
+		// the old ones.
+		if err := h.SavePersist(metaPath); err != nil {
+			slog.Warn("vector: saving a rebuilt graph failed; it is saved at the next flush",
+				"sidecar", metaPath, "err", err)
+		}
+	}
 	return h, nil
+}
+
+// graphPastSidecar reports whether any node links to a slot the sidecar does not
+// have: one past its last, or one on its free list (Reclaim prunes every link to
+// a slot it frees, so a clean save has none). The level-0 lists live in a mapped file that inserts change in place,
+// while the sidecar is only written by SavePersist, so a process killed after
+// inserting leaves a graph newer than its sidecar. Such a link panics the
+// traversal that follows it, or names an unrelated or deleted point.
+func (h *hnsw) graphPastSidecar() bool {
+	for _, nd := range h.nodes {
+		if nd == nil {
+			continue
+		}
+		for lc := 0; lc <= nd.level; lc++ {
+			for _, m := range h.nbrsAt(nd, lc) {
+				if h.nodeAt(m) == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// relinkAll discards every edge and links all nodes again from their stored
+// vectors, keeping slots, levels and the entry point. The entry point is the
+// anchor: it already has the top level (and is the medoid for Vamana). Only for
+// an index nobody else can reach yet.
+func (h *hnsw) relinkAll() {
+	clear(h.level0Len)
+	for _, nd := range h.nodes {
+		if nd != nil {
+			nd.upper = makeUpper(nd.level)
+		}
+	}
+	h.ensureLinkStripes()
+	s := getLayerScratch()
+	defer layerScratchPool.Put(s)
+	for slot, nd := range h.nodes {
+		if nd != nil && uint32(slot) != h.entryPoint { //nolint:gosec // slot index < arena capacity (< 2^32)
+			h.linkOneNode(s, nd.slot, nd.level)
+		}
+	}
 }
 
 // readU32Slice reads a [count u32][count × u32] block (used for the free and

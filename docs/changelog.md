@@ -25,6 +25,16 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   without durable memory, by stopping it cleanly and starting a new one. Over `mcp -connect`, start the server with
   `-durable-collections mcp_memory`. `-data ""` stays non-durable.
   See [What survives a crash](server/mcp.md#what-survives-a-crash).
+- **A `Persistent` HNSW or Vamana collection opens safely after an unclean stop.**
+  A process killed after inserting left a mapped graph with links to points its
+  sidecar did not have, and later inserts or searches could fail with an internal
+  error (`index out of range`). The open now detects such links, warns, and
+  rebuilds the graph from the stored vectors, which takes longer than a normal
+  open. Points added since the last save are still lost: only a write-ahead log
+  keeps them. An insert that panics while linking no longer leaves its point
+  behind; on a collection with a write-ahead log, if the panic lost the
+  point being replaced, the collection refuses writes until a restart, which
+  restores it.
 - **`-durable-collections` and `DirectConfig.DurableCollections`.** A
   single-node server, or an embedded store, can name dense vector collections to
   run with a write-ahead log, synced before each write is acknowledged. A bulk
