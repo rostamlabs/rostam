@@ -3,7 +3,7 @@
 Notable user-visible changes. Entries that alter existing behaviour are marked
 **Breaking** and say what to do about it.
 
-## Unreleased
+## v0.8.0 — 2026-12-31
 
 - **Agent memory survives a crash.** In `rostam-server mcp` with a data
   directory and in the memory daemon, the memory collection now has a
