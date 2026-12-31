@@ -328,3 +328,81 @@ func TestReplayDoesNotDropVectorsEarly(t *testing.T) {
 		t.Error("the vectors are kept after the replay")
 	}
 }
+
+// TestReopenKeepsWritablePQDropVecs: a trained PQDropVecs index that still has
+// its vectors takes inserts, and must do so after a reopen too.
+func TestReopenKeepsWritablePQDropVecs(t *testing.T) {
+	cfg := Config{Dim: durableTestDim, Metric: Cosine, M: 16, EfConstruction: 64, EfSearch: 32, Seed: 1,
+		Quant: QuantPQ, QuantPQM: 2, PQDropVecs: true, IVFTrainThreshold: 8}
+	const n = 40
+	for _, tc := range []struct {
+		name string
+		fill func(*testing.T, *CollectionStore)
+	}{
+		{"vamana bulk build", func(t *testing.T, cs *CollectionStore) {
+			cfg := cfg
+			cfg.IndexType = IndexVamana
+			if err := cs.CreateCollection("mem", cfg); err != nil {
+				t.Fatal(err)
+			}
+			ids, vecs := make([]uint64, n), make([][]float32, n)
+			for i := range ids {
+				ids[i], vecs[i] = uint64(i+1), durableVec(i+1)
+			}
+			if err := cs.StageBulk("mem", ids, vecs); err != nil {
+				t.Fatal(err)
+			}
+			if err := cs.BuildStaged("mem", 1); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"restore of a snapshot with vectors", func(t *testing.T, cs *CollectionStore) {
+			src := cfg
+			src.PQDropVecs = false
+			c, err := NewCollection("src", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			for id := 1; id <= n; id++ {
+				if err := c.Upsert(uint64(id), durableVec(id), "doc", 0, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var snap bytes.Buffer
+			if err := c.Snapshot(&snap); err != nil {
+				t.Fatal(err)
+			}
+			if err := cs.RestoreCollectionWithConfig("mem", cfg, &snap); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cs := openDurable(t, dir, "mem")
+			tc.fill(t, cs)
+			for id := uint64(100); id < 102; id++ { // before and after the reopen
+				c, ok := cs.Acquire("mem")
+				if !ok {
+					t.Fatal("no collection")
+				}
+				if h := c.idx.(*hnsw); h.pqUntrained() || h.vecsDropped() {
+					t.Fatalf("id %d: trained = %v, dropped = %v; want trained with vectors", id, !h.pqUntrained(), h.vecsDropped())
+				}
+				if err := c.Upsert(id, durableVec(int(id)), "doc", 0, nil, nil); err != nil {
+					t.Fatalf("id %d: %v", id, err)
+				}
+				c.Release()
+				if err := cs.Close(); err != nil {
+					t.Fatal(err)
+				}
+				cs = openDurable(t, dir, "mem")
+			}
+			defer func() { _ = cs.Close() }()
+			if got := len(pointsOf(t, cs, "mem")); got != n+2 {
+				t.Errorf("%d points after the reopens, want %d", got, n+2)
+			}
+		})
+	}
+}

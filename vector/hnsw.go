@@ -327,7 +327,7 @@ type hnsw struct {
 	bytesUsed int64         // running byte estimate; guarded by mu
 	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
 
-	vecDropHeld bool // see holdVecDrop; guarded by mu
+	vecDropHeld, vecDropDue bool // see holdVecDrop; guarded by mu
 
 	searchLat latencyHistogram // per-Search wall time
 	insertLat latencyHistogram // per-Insert wall time
@@ -963,25 +963,28 @@ func (h *hnsw) autoTrainLockedPQ(now uint64) error {
 	// Float-drop: mirror BuildConcurrent's guard. After train the codec is trained
 	// (pqUntrained() false) and every slot encoded; release the resident floats so
 	// only the M-byte codes stay in RAM. PQDropVecs=false ⇒ no-op (byte-identical).
-	h.dropVecsLocked()
+	if h.cfg.PQDropVecs && !h.pqUntrained() {
+		if h.vecDropHeld {
+			h.vecDropDue = true // see holdVecDrop
+		} else {
+			h.arena.dropVecs()
+		}
+	}
 	return nil
 }
 
-// dropVecsLocked releases the float vectors of a trained PQDropVecs index, unless
-// a replay holds them (holdVecDrop). Must hold h.mu (write).
-func (h *hnsw) dropVecsLocked() {
-	if h.cfg.PQDropVecs && !h.vecDropHeld && !h.pqUntrained() && !h.vecsDropped() {
-		h.arena.dropVecs()
-	}
-}
-
 // holdVecDrop makes auto-training keep the float vectors while a log is
-// replayed; releasing the hold drops them if they are due.
+// replayed. Releasing the hold makes the drop a training during it put off, and
+// no other: a trained PQDropVecs index can rightly still have its vectors (a
+// Vamana bulk build, or a restore from a snapshot that had them) and take inserts.
 func (h *hnsw) holdVecDrop(hold bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.vecDropHeld = hold
-	h.dropVecsLocked()
+	if !hold && h.vecDropDue {
+		h.vecDropDue = false
+		h.arena.dropVecs()
+	}
 }
 
 // vecsDropped reports whether the resident float32 vectors have been released
