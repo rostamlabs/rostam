@@ -90,6 +90,18 @@ func TestOpenWALSyncsDirectory(t *testing.T) {
 	_ = w.close()
 }
 
+// expireOnReplace runs expire as a replace reaches the index: after the
+// collection's own look at the point, before the index judges the write.
+type expireOnReplace struct {
+	VectorIndex
+	expire func()
+}
+
+func (e *expireOnReplace) replaceInsert(id uint64, vec []float32, ttl time.Duration, meta Metadata, sparse *SparseVector, keyTTLMs map[string]int64, cas CASCond, stamped bool, nowMs uint64) (uint64, map[string]uint64, error) {
+	e.expire()
+	return e.VectorIndex.replaceInsert(id, vec, ttl, meta, sparse, keyTTLMs, cas, stamped, nowMs)
+}
+
 // TestRefusedReplaceAtExpiryKeepsLogUsable: the replaced point's TTL running out
 // while a replace is refused is not a lost point, so the log stays usable.
 func TestRefusedReplaceAtExpiryKeepsLogUsable(t *testing.T) {
@@ -113,18 +125,23 @@ func TestRefusedReplaceAtExpiryKeepsLogUsable(t *testing.T) {
 				t.Fatal("no collection")
 			}
 			defer c.Release()
-			var now, step atomic.Int64
+			var now atomic.Int64
 			now.Store(time.Now().UnixMilli())
-			c.SetNowFunc(func() int64 { return now.Add(step.Load()) })
+			c.SetNowFunc(now.Load)
 			if err := c.Upsert(1, durableVec(1), "a", time.Second, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			step.Store(600) // live at the first clock read of the call, expired at the next
+			if !c.Exists(1) {
+				t.Fatal("the point is not live before the replace")
+			}
+			c.idx = &expireOnReplace{VectorIndex: c.idx, expire: func() { now.Add(2000) }}
 			_, err := c.UpsertCASKeyTTL(1, tc.vec, "b", 0, nil, nil, nil, tc.cas)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
-			step.Store(0)
+			if c.Exists(1) {
+				t.Fatal("the point did not expire during the replace")
+			}
 			if err := c.Upsert(2, durableVec(3), "c", 0, nil, nil); err != nil {
 				t.Errorf("write after a refused replace: %v", err)
 			}

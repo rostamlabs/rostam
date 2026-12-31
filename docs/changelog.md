@@ -30,15 +30,19 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   sidecar did not have, and later inserts or searches could fail with an internal
   error (`index out of range`). The open now detects such links, warns, and
   rebuilds the graph from the stored vectors, which takes longer than a normal
-  open. A rebuild that is interrupted is done again at the next open; if it
-  cannot be recorded on disk, the open fails and leaves the graph as it was.
+  open. A rebuild that is interrupted is done again at the next open. If its
+  start cannot be recorded on disk, the open fails and leaves the graph as it
+  was; if only the finished graph cannot be saved, the open succeeds with a
+  warning, and the next flush saves it or the next open rebuilds it again.
   Points added since the last save are still lost: only a write-ahead log
   keeps them. An insert that fails late, while linking or training, no longer
   leaves its point behind; on a collection with a write-ahead log, if that lost
   the point being replaced, the collection refuses writes until a restart, which
   restores it.
-- **A synced write-ahead log syncs its directory when opened**, so power loss
-  cannot drop a new log file from it. An open or create fails if that sync does.
+- **A synced write-ahead log syncs its directory when opened**, so that a new
+  log file's directory entry is on disk before a write is acknowledged. An open
+  or create fails if that sync does. Windows has no directory sync, so nothing
+  changes there.
 - **`-durable-collections` and `DirectConfig.DurableCollections`.** A
   single-node server, or an embedded store, can name dense vector collections to
   run with a write-ahead log, synced before each write is acknowledged. A bulk

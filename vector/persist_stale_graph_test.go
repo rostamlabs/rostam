@@ -414,6 +414,14 @@ func TestPersistOpenRebuildInterrupted(t *testing.T) {
 			t.Errorf("id %d is not found after an interrupted rebuild: %v", i+1, res)
 		}
 	}
+	for id := uint64(saved + 1); id <= saved+later; id++ {
+		if h3.Exists(id) {
+			t.Errorf("id %d, added after the last save, is served without its sidecar entry", id)
+		}
+	}
+	if got := h3.Stats().Size; got != saved {
+		t.Errorf("size = %d, want the %d saved points", got, saved)
+	}
 }
 
 // TestFailedLinkIsNotElected: a node whose link phase panicked is not part of
