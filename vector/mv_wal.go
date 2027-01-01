@@ -193,18 +193,17 @@ func replayMVWAL(path string, m *MultiVectorIndex) error {
 		return err
 	}
 	return replayFramed(path, func(rec []byte) error {
-		if skip--; skip >= 0 {
-			return nil
-		}
-		return replayMVRecord(rec, m)
+		skip--
+		return replayMVRecord(rec, m, skip < 0)
 	})
 }
 
-// replayMVRecord decodes one MV record payload and re-applies it onto m. Returns
+// replayMVRecord decodes one MV record payload and, if apply is set, re-applies it
+// onto m: a record the checkpoint covers is still checked. Returns
 // errStopReplay on a malformed body, which replayFramed reports as ErrLogDamaged
 // (mirrors named replayNamedRecord). Apply errors from the mutators are swallowed — replay
 // is idempotent on top of the snapshot checkpoint.
-func replayMVRecord(payload []byte, m *MultiVectorIndex) error {
+func replayMVRecord(payload []byte, m *MultiVectorIndex, apply bool) error {
 	r := bytes.NewReader(payload)
 	t, err := r.ReadByte()
 	if err != nil {
@@ -216,7 +215,9 @@ func replayMVRecord(payload []byte, m *MultiVectorIndex) error {
 		if err != nil {
 			return errStopReplay
 		}
-		_ = m.Delete(docID)
+		if apply {
+			_ = m.Delete(docID)
+		}
 		return nil
 	case mvSetPayloadRec:
 		docID, err := readU64(r)
@@ -235,7 +236,9 @@ func replayMVRecord(payload []byte, m *MultiVectorIndex) error {
 		if !ok {
 			return errStopReplay
 		}
-		m.restorePayload(docID, meta, ke, version) // verbatim version (NOT re-bumped)
+		if apply {
+			m.restorePayload(docID, meta, ke, version) // verbatim version (NOT re-bumped)
+		}
 		return nil
 	case mvAddRec:
 		docID, err := readU64(r)
@@ -289,6 +292,9 @@ func replayMVRecord(payload []byte, m *MultiVectorIndex) error {
 		sparse, ok := readOptMVSparse(r)
 		if !ok {
 			return errStopReplay
+		}
+		if !apply {
+			return nil
 		}
 		// restoreAdd sets the version VERBATIM (NOT re-bumped); a 0 version (an old
 		// record predating the version block) defaults a fresh add to 1. The optional

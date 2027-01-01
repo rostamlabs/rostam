@@ -10,7 +10,7 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   place, so a slot reused after the last save held the new vector while the saved
   state still named the old point. The saved vector is now kept in a
   `<collection>.meta.undo` file before its first overwrite, and the next open puts
-  it back and rebuilds the graph. This covers a killed process, not a power loss.
+  it back, and rebuilds the graph of an HNSW or Vamana index. This covers a killed process, not a power loss.
   A write that cannot keep the old vector (a full disk) is refused.
 - **A bulk build into an emptied mapped index no longer leaves its slots on the
   free list**, where a later insert overwrote a built point. A bulk build into a

@@ -428,7 +428,7 @@ func TestMVDenseOnlyWALByteIdentical(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if err := replayMVRecord(withSparse, m); err != nil {
+	if err := replayMVRecord(withSparse, m, true); err != nil {
 		t.Fatalf("replay of sparse-bearing record failed: %v", err)
 	}
 	got, ok := m.GetSparse(1)

@@ -196,10 +196,8 @@ func replayNamedWAL(path string, nc *NamedCollection) error {
 		return err
 	}
 	return replayFramed(path, func(rec []byte) error {
-		if skip--; skip >= 0 {
-			return nil
-		}
-		return replayNamedRecord(rec, nc)
+		skip--
+		return replayNamedRecord(rec, nc, skip < 0)
 	})
 }
 
@@ -247,11 +245,12 @@ func namedInsertsInto(rec []byte, spaces map[string]bool) bool {
 	return false
 }
 
-// replayNamedRecord decodes one named record payload and re-applies it onto nc.
+// replayNamedRecord decodes one named record payload and, if apply is set,
+// re-applies it onto nc: a record the checkpoint covers is still checked.
 // Returns errStopReplay on a malformed body, which replayFramed reports as
 // ErrLogDamaged (mirrors dense replayRecord). Apply errors from the mutators are swallowed —
 // replay is idempotent on top of the snapshot checkpoint.
-func replayNamedRecord(payload []byte, nc *NamedCollection) error {
+func replayNamedRecord(payload []byte, nc *NamedCollection, apply bool) error {
 	r := bytes.NewReader(payload)
 	t, err := r.ReadByte()
 	if err != nil {
@@ -263,7 +262,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		if err != nil {
 			return errStopReplay
 		}
-		_, _ = nc.Delete(id)
+		if apply {
+			_, _ = nc.Delete(id)
+		}
 		return nil
 	case namedSetPayloadRec:
 		id, err := readU64(r)
@@ -282,7 +283,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		if !ok {
 			return errStopReplay
 		}
-		nc.restorePayload(id, meta, ke, version) // verbatim version (NOT re-bumped)
+		if apply {
+			nc.restorePayload(id, meta, ke, version) // verbatim version (NOT re-bumped)
+		}
 		return nil
 	case namedInsertRec:
 		id, err := readU64(r)
@@ -337,6 +340,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		sparseVectors, ok := readNamedSparseVectors(r)
 		if !ok {
 			return errStopReplay
+		}
+		if !apply {
+			return nil
 		}
 		// RestoreInsert sets the version VERBATIM (NOT re-bumped); a 0 version (an old
 		// record predating the version block) defaults a fresh insert to 1.

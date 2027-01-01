@@ -180,6 +180,31 @@ func TestDroppedFamiliesKeepPoints(t *testing.T) {
 			copyTestFile(t, log, f.logPath(dead))
 			check(t, openFamily(t, dead), want)
 
+			// A malformed record (a delete without its id) before the last insert is
+			// covered by the checkpoint too, and still reported.
+			bad := filepath.Join(t.TempDir(), "bad")
+			copyTree(t, dir, bad)
+			w, err := openWAL(f.logPath(bad), true)
+			must(t, err)
+			del := byte(namedDeleteRec)
+			if name == "multi-vector" {
+				del = byte(mvDeleteRec)
+			}
+			_, err = w.appendFramedStaged([]byte{del})
+			must(t, err)
+			must(t, w.close())
+			head, err := os.ReadFile(f.logPath(bad))
+			must(t, err)
+			tail, err := os.ReadFile(log)
+			must(t, err)
+			must(t, os.WriteFile(f.logPath(bad), append(head, tail...), 0o600))
+			if cs, err := OpenCollectionStore(bad); !errors.Is(err, ErrLogDamaged) {
+				t.Errorf("open with a malformed record: %v, want ErrLogDamaged", err)
+				if err == nil {
+					_ = cs.Close()
+				}
+			}
+
 			if name != "multi-vector" {
 				return
 			}
