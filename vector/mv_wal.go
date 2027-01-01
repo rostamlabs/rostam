@@ -182,9 +182,20 @@ func (w *wal) appendMVSetPayloadStaged(docID uint64, meta Metadata, keyExpires m
 // deadlines (restorePayload, not SetPayload — replay must not recompute now+ttl).
 // A malformed record fails the replay with ErrLogDamaged and an unknown tag with
 // errUnknownWALRecord; a torn tail is cut by the framed core (see replayFramed).
-// A missing file replays nothing.
+// A missing file replays nothing. An inner index that drops its float vectors is
+// handled as in Collection.replayWAL.
 func replayMVWAL(path string, m *MultiVectorIndex) error {
+	defer holdVecDropOf(m.idx)()
+	skip, err := coveredRecords(path, takesNoInsert(m.idx), func(rec []byte) bool {
+		return len(rec) > 0 && mvWALRecType(rec[0]) == mvAddRec
+	})
+	if err != nil {
+		return err
+	}
 	return replayFramed(path, func(rec []byte) error {
+		if skip--; skip >= 0 {
+			return nil
+		}
 		return replayMVRecord(rec, m)
 	})
 }

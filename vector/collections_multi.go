@@ -101,7 +101,7 @@ func removeClusterMVFiles(cfg MultiVectorConfig) {
 	if cfg.MmapPath == "" {
 		return
 	}
-	for _, p := range []string{cfg.MmapPath, cfg.GraphMmapPath, mvMetaPath(cfg), mvMapsPath(cfg)} {
+	for _, p := range []string{cfg.MmapPath, cfg.GraphMmapPath, mvMetaPath(cfg), mvMetaPath(cfg) + undoExt, mvMapsPath(cfg)} {
 		_ = os.Remove(p)
 	}
 }
@@ -388,7 +388,7 @@ func (s *CollectionStore) retireMulti(canonical string, idx *MultiVectorIndex) {
 	eff := s.withMVPaths(canonical, MultiVectorConfig{Persistent: true, MmapPath: vecs})
 	idxCfg := idx.cfg
 	idx.retire(func() {
-		for _, p := range []string{cfgPath, vecs, graph, mvMetaPath(eff), mvMapsPath(eff), wsnap, wwal} {
+		for _, p := range []string{cfgPath, vecs, graph, mvMetaPath(eff), mvMetaPath(eff) + undoExt, mvMapsPath(eff), wsnap, wwal} {
 			_ = os.Remove(p)
 		}
 		removeClusterMVFiles(idxCfg)
@@ -820,6 +820,13 @@ type mvConfigMarker struct {
 	IVFRerank         bool      `json:"ivf_rerank,omitempty"`
 	OPQ               bool      `json:"opq,omitempty"`
 	IVFTrainThreshold int       `json:"ivf_train_threshold,omitempty"`
+
+	FilterFirstRelativeBP int     `json:"filter_first_relative_bp,omitempty"`
+	OPQIters              int     `json:"opq_iters,omitempty"`
+	IVFDriftRetrain       bool    `json:"ivf_drift_retrain,omitempty"`
+	IVFDriftGrowthFactor  float64 `json:"ivf_drift_growth_factor,omitempty"`
+	IVFDriftFactor        float64 `json:"ivf_drift_factor,omitempty"`
+	PQDropVecs            bool    `json:"pq_drop_vecs,omitempty"`
 }
 
 func writeMVConfig(path string, cfg MultiVectorConfig) error {
@@ -830,6 +837,10 @@ func writeMVConfig(path string, cfg MultiVectorConfig) error {
 		IndexType: cfg.IndexType, IVFNlist: cfg.IVFNlist, IVFNprobe: cfg.IVFNprobe,
 		IVFPQ: cfg.IVFPQ, IVFPQM: cfg.IVFPQM, IVFRerank: cfg.IVFRerank, OPQ: cfg.OPQ,
 		IVFTrainThreshold: cfg.IVFTrainThreshold,
+
+		FilterFirstRelativeBP: cfg.FilterFirstRelativeBP, OPQIters: cfg.OPQIters,
+		IVFDriftRetrain: cfg.IVFDriftRetrain, IVFDriftGrowthFactor: cfg.IVFDriftGrowthFactor,
+		IVFDriftFactor: cfg.IVFDriftFactor, PQDropVecs: cfg.PQDropVecs,
 	})
 	if err != nil {
 		return err
@@ -853,5 +864,9 @@ func readMVConfig(path string) (MultiVectorConfig, error) {
 		IndexType: m.IndexType, IVFNlist: m.IVFNlist, IVFNprobe: m.IVFNprobe,
 		IVFPQ: m.IVFPQ, IVFPQM: m.IVFPQM, IVFRerank: m.IVFRerank, OPQ: m.OPQ,
 		IVFTrainThreshold: m.IVFTrainThreshold,
+
+		FilterFirstRelativeBP: m.FilterFirstRelativeBP, OPQIters: m.OPQIters,
+		IVFDriftRetrain: m.IVFDriftRetrain, IVFDriftGrowthFactor: m.IVFDriftGrowthFactor,
+		IVFDriftFactor: m.IVFDriftFactor, PQDropVecs: m.PQDropVecs,
 	}, nil
 }

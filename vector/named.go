@@ -622,6 +622,14 @@ func (nc *NamedCollection) insertLockedAt(id uint64, vectors map[string][]float3
 	// mid-loop failure (which would leave earlier spaces updated but the shared
 	// meta/ids stale) is unreachable. If per-space quotas are ever added, add
 	// rollback of the already-updated spaces here.
+	//
+	// A space that takes no insert is found before the loop for the same reason:
+	// the Delete below would already have removed the point's vector from it.
+	for name := range vectors {
+		if takesNoInsert(nc.indexes[name]) {
+			return 0, nil, ErrPQDropVecsReadOnly
+		}
+	}
 	for name, vec := range vectors {
 		idx := nc.indexes[name]
 		// No-CAS (CASCond{}) on the per-space sub-index; the named family's own

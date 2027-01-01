@@ -154,6 +154,7 @@ type ivf struct {
 	bucket    *tokenBucket
 	bytesUsed int64
 	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
+	saveMu    sync.Mutex    // held by savePersist, before mu
 
 	searchLat latencyHistogram
 	insertLat latencyHistogram
@@ -652,6 +653,10 @@ func (ix *ivf) insertLockedAt(id uint64, stored []float32, ttl time.Duration, me
 	if ix.cfg.MaxBytes > 0 && bytesAfterReclaim+insertBytes > ix.cfg.MaxBytes {
 		ix.quotaRejects.Add(1)
 		return 0, ErrCollectionFull
+	}
+
+	if err := ix.arena.keepNextSaved(reclaimSlot, reclaiming); err != nil {
+		return 0, err
 	}
 
 	// PAST EVERY REJECTION: free the dead slot and let arena.Insert directly below
