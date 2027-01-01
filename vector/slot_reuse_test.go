@@ -3,6 +3,7 @@
 package vector
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -166,6 +167,9 @@ func TestSaveAfterSlotReuseKeepsNewVectors(t *testing.T) {
 			}
 			if err := idx.SavePersist(meta); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := os.Stat(meta + undoExt); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the undo file outlives the save: %v", err)
 			}
 			again, _ := crash(t, name, live)
 			assertSaved(t, again, want)
@@ -347,6 +351,92 @@ func TestUndoFileEdges(t *testing.T) {
 		}
 		assertSaved(t, idx, want)
 	})
+}
+
+// TestSaveWithFailedDirSyncIsProtected: the renamed sidecar is what an open
+// after a kill reads, even if the save then failed.
+func TestSaveWithFailedDirSyncIsProtected(t *testing.T) {
+	const n = 20
+	for name := range mappedConfigs("") {
+		t.Run(name, func(t *testing.T) {
+			live := t.TempDir()
+			idx, err := newIndex(mappedConfigs(live)[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = idx.Close() }()
+			vecs := unitVecs(17, 2*n, 16)
+			want := map[uint64][]float32{}
+			for i := 0; i < n; i++ {
+				if i == n/2 {
+					if err := idx.SavePersist(filepath.Join(live, "c.meta")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mustInsert(t, idx, uint64(i+1), vecs[i])
+				want[uint64(i+1)] = vecs[i]
+			}
+			sync, injected := syncDirf, errors.New("injected")
+			syncDirf = func(string) error { return injected }
+			err = idx.SavePersist(filepath.Join(live, "c.meta"))
+			syncDirf = sync
+			if !errors.Is(err, injected) {
+				t.Fatalf("save: %v, want the sync failure", err)
+			}
+			if _, _, err := idx.replaceInsert(4, vecs[n], 0, nil, nil, nil, CASCond{}, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			again, _ := crash(t, name, live)
+			assertSaved(t, again, want)
+		})
+	}
+}
+
+// TestBulkBuildRefusedAfterDrop: an emptied index that dropped its vectors still
+// cannot store any. The build used to overwrite the saved vector file, or panic.
+func TestBulkBuildRefusedAfterDrop(t *testing.T) {
+	live := t.TempDir()
+	config := func(dir string) Config {
+		cfg := mappedConfigs(dir)["hnsw"]
+		cfg.Quant, cfg.QuantPQM, cfg.PQDropVecs, cfg.IVFTrainThreshold = QuantPQ, 4, true, 30
+		return cfg
+	}
+	idx, err := newIndex(config(live))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	vecs := unitVecs(19, 30, 16)
+	want := map[uint64][]float32{}
+	for i := 0; i < 30; i++ {
+		if i == 20 {
+			if err := idx.SavePersist(filepath.Join(live, "c.meta")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustInsert(t, idx, uint64(i+1), vecs[i])
+		if i < 20 {
+			want[uint64(i+1)] = vecs[i]
+		}
+	}
+	if !takesNoInsert(idx) {
+		t.Fatal("the vectors were not dropped: the test proves nothing")
+	}
+	for i := 0; i < 30; i++ {
+		mustDelete(t, idx, uint64(i+1))
+	}
+	idx.Reclaim()
+	if err := idx.BuildConcurrent([]uint64{100, 101}, vecs[:2], 1); !errors.Is(err, ErrPQDropVecsReadOnly) {
+		t.Errorf("build: %v, want ErrPQDropVecsReadOnly", err)
+	}
+	dead := t.TempDir()
+	copyTree(t, live, dead)
+	again, err := openIndex(config(dead), filepath.Join(dead, "c.meta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = again.Close() }()
+	assertSaved(t, again, want)
 }
 
 // BenchmarkReplaceSaved replaces each saved point of a mapped index once, the

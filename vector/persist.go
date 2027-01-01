@@ -187,11 +187,7 @@ func (h *hnsw) SavePersist(metaPath string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := renameDurable(tmp, metaPath); err != nil { // atomic publish (rename + dir fsync)
-		return err
-	}
-	h.arena.startUndo(metaPath, id)
-	return nil
+	return h.arena.publishSidecar(tmp, metaPath, id)
 }
 
 // writeMeta serializes the sidecar: header + per-slot ids/levels/level0Len +

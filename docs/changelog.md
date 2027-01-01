@@ -13,7 +13,9 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
   it back and rebuilds the graph. This covers a killed process, not a power loss.
   A write that cannot keep the old vector (a full disk) is refused.
 - **A bulk build into an emptied mapped index no longer leaves its slots on the
-  free list**, where a later insert overwrote a built point.
+  free list**, where a later insert overwrote a built point. A bulk build into a
+  `PQDropVecs` index that has dropped its vectors is refused with
+  `ErrPQDropVecsReadOnly`, like an insert; it could panic or damage saved points.
 - **Named and multi-vector collections with `PQDropVecs` no longer lose points.**
   An upsert they refused (`ErrPQDropVecsReadOnly`) had already deleted the old
   vectors; a multi-vector document could reach the training threshold between two

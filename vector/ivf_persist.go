@@ -390,11 +390,7 @@ func (ix *ivf) savePersist(metaPath string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := renameDurable(tmp, metaPath); err != nil { // atomic publish (rename + dir fsync)
-		return err
-	}
-	ix.arena.startUndo(metaPath, id)
-	return nil
+	return ix.arena.publishSidecar(tmp, metaPath, id)
 }
 
 // openPersistIVF reopens an IVF index saved with SavePersist, mapping its vecs file

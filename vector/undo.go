@@ -3,6 +3,7 @@
 package vector
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 )
 
 // A persistent index without a write-ahead log changes its mapped vector file in
@@ -25,7 +27,8 @@ import (
 //
 // The file is [save id][record...], a record being [slot u32][crc32c u32][dim x
 // f32] in little-endian. The save id names the one save the records belong to:
-// any other file is ignored, so a save needs no step to discard the old one.
+// any other file is ignored, so a stop between a save and the removal of the old
+// file does no harm.
 // Nothing is synced, as with the mapped file itself: this covers a killed
 // process, not a power loss.
 
@@ -179,26 +182,62 @@ func undoSum(rec []byte) uint32 {
 	return crc32.Update(crc32.Checksum(rec[:4], castagnoli), castagnoli, rec[undoRecHead:])
 }
 
+// publishSidecar atomically renames a written sidecar into place and protects
+// what it describes. That starts at the rename and not at the directory sync: a
+// killed process leaves the renamed file even when the sync failed.
+func (a *arena) publishSidecar(tmp, metaPath string, id saveID) error {
+	if err := os.Rename(tmp, metaPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	a.startUndo(metaPath, id)
+	_ = os.Remove(metaPath + undoExt) // of the save before; ignored if it stays
+	dir := filepath.Dir(metaPath)
+	if err := syncDirf(dir); err != nil {
+		return fmt.Errorf("vector: fsync dir %s: %w", dir, err)
+	}
+	return nil
+}
+
 // applyUndo puts the vectors kept since the save id back into the just mapped
 // arena and returns how many there were. A torn last record was never followed
-// by its overwrite, so reading stops there.
+// by its overwrite, so reading stops there. The file can be as large as the
+// vectors, so it is streamed.
 func (a *arena) applyUndo(metaPath string, id saveID) (int, error) {
-	data, err := os.ReadFile(metaPath + undoExt)
+	fail := func(err error) (int, error) {
+		return 0, fmt.Errorf("vector: reading the saved vectors of reused slots: %w", err)
+	}
+	f, err := os.Open(metaPath + undoExt)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("vector: reading the saved vectors of reused slots: %w", err)
+		return fail(err)
 	}
-	if !bytes.HasPrefix(data, id[:]) {
+	defer func() { _ = f.Close() }()
+	r := bufio.NewReaderSize(f, 1<<16)
+	// full reads len(b) bytes, or reports that the file ends before.
+	full := func(b []byte) (bool, error) {
+		_, err := io.ReadFull(r, b)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	var of saveID
+	if ok, err := full(of[:]); err != nil {
+		return fail(err)
+	} else if !ok || of != id {
 		return 0, nil // of another save
 	}
-	data = data[len(id):]
-	n, size := 0, undoRecHead+4*a.dim
-	for ; len(data) >= size; data = data[size:] {
-		rec := data[:size]
+	n, rec := 0, make([]byte, undoRecHead+4*a.dim)
+	for {
+		ok, err := full(rec)
+		if err != nil {
+			return fail(err)
+		}
 		slot := binary.LittleEndian.Uint32(rec)
-		if binary.LittleEndian.Uint32(rec[4:]) != undoSum(rec) || int(slot) >= a.Capacity() {
+		if !ok || binary.LittleEndian.Uint32(rec[4:]) != undoSum(rec) || int(slot) >= a.Capacity() {
 			break
 		}
 		vec := a.Vec(slot)

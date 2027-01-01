@@ -217,6 +217,9 @@ func (a *arena) Reserve(n int) error {
 	if a.mmapF == nil && len(a.vecs) != 0 {
 		return ErrReserveNonEmpty
 	}
+	if a.vecsDropped {
+		return ErrPQDropVecsReadOnly // emptied or not, it stores no vectors
+	}
 	// An emptied mmap-backed arena still has its old slots, all free: the build
 	// overwrites them, and takes them off the free list.
 	if err := a.keepAllSaved(); err != nil {
