@@ -562,7 +562,7 @@ func wipeVectorDataFiles(vd string) error {
 			return nil
 		}
 		switch filepath.Ext(d.Name()) {
-		case ".vecs", ".graph", ".meta", ".wal", ".snap", ".maps", ".nsnap", ".nwal", ".mvwsnap", ".mvwal":
+		case ".vecs", ".graph", ".meta", undoExt, ".wal", ".snap", ".maps", ".nsnap", ".nwal", ".mvwsnap", ".mvwal":
 			if rerr := os.Remove(path); rerr != nil && !os.IsNotExist(rerr) { //nolint:gosec // local data dir under our control, not attacker-supplied paths
 				return rerr
 			}
@@ -800,7 +800,7 @@ func (s *CollectionStore) dropCollection(canonical string, forPublish bool) erro
 			_ = os.Remove(snapPath)
 			_ = os.Remove(vecsPath)
 			_ = os.Remove(graphPath)
-			_ = os.Remove(metaPath)
+			removeSidecar(metaPath)
 			_ = os.Remove(walPath)
 			if !forPublish {
 				removeRestoreLeftovers(snapPath)
@@ -849,7 +849,7 @@ func (s *CollectionStore) dropCollection(canonical string, forPublish bool) erro
 		// Single-node persistent files + cluster generation files (no-ops if absent).
 		_ = os.Remove(vecsPath)
 		_ = os.Remove(graphPath)
-		_ = os.Remove(metaPath)
+		removeSidecar(metaPath)
 		_ = os.Remove(walPath)
 		removeClusterMmapFiles(colCfg)
 	})

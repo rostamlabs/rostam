@@ -167,6 +167,12 @@ func (h *hnsw) SavePersist(metaPath string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	id, err := writeSaveID(bw)
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := bw.Flush(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
@@ -181,7 +187,7 @@ func (h *hnsw) SavePersist(metaPath string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return renameDurable(tmp, metaPath) // atomic publish (rename + dir fsync)
+	return h.arena.publishSidecar(tmp, metaPath, id)
 }
 
 // writeMeta serializes the sidecar: header + per-slot ids/levels/level0Len +
@@ -661,6 +667,8 @@ func openPersist(cfg Config, metaPath string) (*hnsw, error) {
 		return nil, err
 	}
 
+	undone := 0 // vectors put back from the undo file, whose links are of other points
+
 	// v9 (float-drop): the vecs file is gone — do NOT map it. Load the codebooks
 	// (+R), then the codes VERBATIM, and mark the arena dropped WITHOUT re-encoding
 	// (there are no floats to encode from). v6/v7/v8 map the vecs file and re-encode
@@ -690,6 +698,10 @@ func openPersist(cfg Config, metaPath string) (*hnsw, error) {
 		// Attach the existing vector + graph mmap files (map at their current size,
 		// no truncation), then re-encode codes and rebuild the id map.
 		if err := h.arena.loadMmapVecs(cfg.MmapPath, int(n)); err != nil {
+			_ = h.Close()
+			return nil, err
+		}
+		if undone, err = h.arena.applyUndo(metaPath, saveIDOf(data)); err != nil {
 			_ = h.Close()
 			return nil, err
 		}
@@ -978,7 +990,8 @@ func openPersist(cfg Config, metaPath string) (*hnsw, error) {
 	// directly, bypassing SetExpires/SetKeyExpires's incremental deadline-count
 	// maintenance (the TTL sweep's fast-path gate) — recompute once, in bulk.
 	h.arena.RecomputeDeadlineCounts()
-	past := h.graphPastSidecar()
+	h.arena.startUndo(metaPath, saveIDOf(data))
+	past := undone > 0 || h.graphPastSidecar()
 	if past && h.arena.vecsDropped {
 		_ = h.Close()
 		return nil, ErrPersistFormat // no vectors to relink from

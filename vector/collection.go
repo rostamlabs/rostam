@@ -1597,23 +1597,20 @@ func (c *Collection) payloadOpCAS(cas CASCond, op func(CASCond) (Metadata, map[s
 // them, so it could otherwise drop before the last insert.
 func (c *Collection) replayWAL(path string) error {
 	skip := 0 // records the checkpoint covers
-	if h, ok := c.idx.(*hnsw); ok {
-		if h.vecsDropped() {
-			n := 0
-			if err := replayWAL(path,
-				func(uint64, []float32, time.Duration, Metadata, *SparseVector, map[string]uint64, uint64) {
-					n++
-					skip = n
-				},
-				func(uint64) { n++ },
-				func(uint64, Metadata, map[string]uint64, uint64) { n++ },
-			); err != nil {
-				return err
-			}
+	if takesNoInsert(c.idx) {
+		n := 0
+		if err := replayWAL(path,
+			func(uint64, []float32, time.Duration, Metadata, *SparseVector, map[string]uint64, uint64) {
+				n++
+				skip = n
+			},
+			func(uint64) { n++ },
+			func(uint64, Metadata, map[string]uint64, uint64) { n++ },
+		); err != nil {
+			return err
 		}
-		h.holdVecDrop(true)
-		defer h.holdVecDrop(false)
 	}
+	defer holdVecDropOf(c.idx)()
 	covered := func() bool { skip--; return skip >= 0 }
 	return replayWAL(path,
 		// An insert record says "after this op the id holds this point": a logged

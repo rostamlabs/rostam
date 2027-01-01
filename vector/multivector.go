@@ -621,6 +621,17 @@ func (m *MultiVectorIndex) addCASKeyTTLSparseBody(docID uint64, tokens [][]float
 	return version, nil
 }
 
+// holdForAddLocked begins adding a document's tokens, before anything is
+// removed or inserted. It refuses (ErrPQDropVecsReadOnly) when the inner index
+// takes no more inserts, and keeps it from getting there between two tokens of
+// the document: until release runs. Caller holds m.mu (write).
+func (m *MultiVectorIndex) holdForAddLocked() (release func(), err error) {
+	if takesNoInsert(m.idx) {
+		return nil, ErrPQDropVecsReadOnly
+	}
+	return holdVecDropOf(m.idx), nil
+}
+
 // addLockedAt is addLocked computing the per-key payload deadline against the
 // caller-supplied `now` (unix millis) instead of the wall clock, so a replicated MV
 // add stamps byte-identical per-key deadlines on every replica (#4 vector TTL
@@ -636,6 +647,11 @@ func (m *MultiVectorIndex) addLockedAt(docID uint64, tokens [][]float32, meta Me
 	if err := cas.check(prevVersion); err != nil {
 		return 0, nil, err
 	}
+	release, err := m.holdForAddLocked()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer release()
 	// A replace clears the doc's prior per-key deadlines (removeLocked deletes
 	// m.keyTTL[docID]); the fresh add then sets new deadlines from keyTTLMs below.
 	if _, exists := m.docTokens[docID]; exists {
@@ -700,6 +716,11 @@ func (m *MultiVectorIndex) restoreAdd(docID uint64, tokens [][]float32, meta Met
 	m.startSweeper() // launch the per-key-TTL sweeper on first (replayed) add
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	release, err := m.holdForAddLocked()
+	if err != nil {
+		return err
+	}
+	defer release()
 	prevVersion := m.version[docID]
 	if _, exists := m.docTokens[docID]; exists {
 		m.removeLocked(docID)
@@ -811,6 +832,11 @@ func (m *MultiVectorIndex) addIfAbsentLocked(docID uint64, tokens [][]float32, m
 	if _, exists := m.docTokens[docID]; exists {
 		return false, nil // no-op: docID already live, never clobber
 	}
+	release, err := m.holdForAddLocked()
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	// Insert under the same lock (cannot call the public Add: it would re-lock).
 	ids := make([]uint64, len(tokens))
 	for i, t := range tokens {
@@ -919,6 +945,11 @@ func (m *MultiVectorIndex) addIfAbsentVersionLocked(docID uint64, tokens [][]flo
 	if _, exists := m.docTokens[docID]; exists {
 		return false, 0, nil // no-op: docID already live, never clobber
 	}
+	release, err := m.holdForAddLocked()
+	if err != nil {
+		return false, 0, err
+	}
+	defer release()
 	ids := make([]uint64, len(tokens))
 	for i, t := range tokens {
 		m.nextToken++

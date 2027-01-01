@@ -320,7 +320,7 @@ func (s *CollectionStore) promoteCold(canonical string, e *coldEntry) error {
 			_ = os.Remove(snapPath)
 			_ = os.Remove(vecsPath)
 			_ = os.Remove(graphPath)
-			_ = os.Remove(metaPath)
+			removeSidecar(metaPath)
 			_ = os.Remove(walPath)
 			removeClusterMmapFiles(colCfg)
 		})

@@ -327,7 +327,8 @@ type hnsw struct {
 	bytesUsed int64         // running byte estimate; guarded by mu
 	lostRepl  atomic.Uint64 // see VectorIndex.lostReplaces
 
-	vecDropHeld, vecDropDue bool // see holdVecDrop; guarded by mu
+	vecDropHolds int  // see holdVecDrop; guarded by mu
+	vecDropDue   bool // as above
 
 	searchLat latencyHistogram // per-Search wall time
 	insertLat latencyHistogram // per-Insert wall time
@@ -964,7 +965,7 @@ func (h *hnsw) autoTrainLockedPQ(now uint64) error {
 	// (pqUntrained() false) and every slot encoded; release the resident floats so
 	// only the M-byte codes stay in RAM. PQDropVecs=false ⇒ no-op (byte-identical).
 	if h.cfg.PQDropVecs && !h.pqUntrained() {
-		if h.vecDropHeld {
+		if h.vecDropHolds > 0 {
 			h.vecDropDue = true // see holdVecDrop
 		} else {
 			h.arena.dropVecs()
@@ -973,18 +974,45 @@ func (h *hnsw) autoTrainLockedPQ(now uint64) error {
 	return nil
 }
 
-// holdVecDrop makes auto-training keep the float vectors while a log is
-// replayed. Releasing the hold makes the drop a training during it put off, and
-// no other: a trained PQDropVecs index can rightly still have its vectors (a
-// Vamana bulk build, or a restore from a snapshot that had them) and take inserts.
-func (h *hnsw) holdVecDrop(hold bool) {
+// holdVecDrop makes auto-training keep the float vectors until the returned
+// release runs: while a log is replayed, or a document's tokens are added. Holds
+// nest. The last release makes the drop a training during them put off, and no
+// other: a trained PQDropVecs index can rightly still have its vectors (a Vamana
+// bulk build, or a restore from a snapshot that had them) and take inserts.
+func (h *hnsw) holdVecDrop() (release func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.vecDropHeld = hold
-	if !hold && h.vecDropDue {
-		h.vecDropDue = false
-		h.arena.dropVecs()
+	h.vecDropHolds++
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.vecDropHolds--
+		if h.vecDropHolds == 0 && h.vecDropDue {
+			h.vecDropDue = false
+			h.arena.dropVecs()
+		}
 	}
+}
+
+// holdVecDropOf is holdVecDrop for an index that may be of another type.
+func holdVecDropOf(idx VectorIndex) (release func()) {
+	if h, ok := idx.(*hnsw); ok && h.cfg.PQDropVecs {
+		return h.holdVecDrop()
+	}
+	return func() {}
+}
+
+// takesNoInsert reports whether idx refuses every insert (ErrPQDropVecsReadOnly)
+// because it has dropped its float vectors. It asks the index and not its config:
+// a multi-vector marker written before it had the setting reopens without it.
+func takesNoInsert(idx VectorIndex) bool {
+	h, ok := idx.(*hnsw)
+	if !ok {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.vecsDropped()
 }
 
 // vecsDropped reports whether the resident float32 vectors have been released
@@ -2246,6 +2274,10 @@ func (h *hnsw) placeLockedAt(id uint64, stored []float32, ttl time.Duration, met
 			h.quotaRejects.Add(1)
 			return 0, ErrCollectionFull
 		}
+	}
+
+	if err := h.arena.keepNextSaved(reclaimSlot, reclaiming); err != nil {
+		return 0, err
 	}
 
 	// PAST EVERY REJECTION. Free the dead slot now, and let the arena.Insert

@@ -285,6 +285,8 @@ func (ix *ivf) readIVFCore(br *bufio.Reader, dim int, withDriftMeta, withSOAR bo
 //
 // Safe to call while live (read lock), exactly like the HNSW sidecar.
 func (ix *ivf) savePersist(metaPath string) error {
+	ix.saveMu.Lock() // one save at a time: they share the staging file and the undo state
+	defer ix.saveMu.Unlock()
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 
@@ -372,6 +374,11 @@ func (ix *ivf) savePersist(metaPath string) error {
 		return err
 	}
 
+	id, err := writeSaveID(bw)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := bw.Flush(); err != nil {
 		_ = f.Close()
 		return err
@@ -383,7 +390,7 @@ func (ix *ivf) savePersist(metaPath string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return renameDurable(tmp, metaPath) // atomic publish (rename + dir fsync)
+	return ix.arena.publishSidecar(tmp, metaPath, id)
 }
 
 // openPersistIVF reopens an IVF index saved with SavePersist, mapping its vecs file
@@ -462,6 +469,13 @@ func openPersistIVF(cfg Config, metaPath string) (*ivf, error) {
 		_ = ix.Close()
 		return nil, err
 	}
+	if !ix.arena.vecsDropped {
+		if _, err := ix.arena.applyUndo(metaPath, saveIDOf(data)); err != nil {
+			_ = ix.Close()
+			return nil, err
+		}
+	}
+	ix.arena.startUndo(metaPath, saveIDOf(data))
 	if err := ix.readIVFCore(br, int(dim), version >= 2, version >= 3); err != nil {
 		_ = ix.Close()
 		return nil, err

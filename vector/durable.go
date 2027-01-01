@@ -203,7 +203,7 @@ func rewriteSyncedManifest(canonical string, cfg Config, cfgPath string) {
 // the next open.
 func (s *CollectionStore) removeMappedLeftovers(canonical string) {
 	vecsPath, graphPath, metaPath, _ := s.persistPaths(canonical)
-	for _, p := range []string{vecsPath, graphPath, metaPath} {
+	for _, p := range []string{vecsPath, graphPath, metaPath, metaPath + undoExt} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			slog.Warn("vector: removing a file left by an earlier form of a durable collection failed; the next open retries",
 				"collection", canonical, "file", p, "err", err)

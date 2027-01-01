@@ -5,6 +5,26 @@ Notable user-visible changes. Entries that alter existing behaviour are marked
 
 ## Unreleased
 
+- **A killed process no longer leaves another point's vector under a saved id.**
+  A `Persistent` collection without a write-ahead log changes its vector file in
+  place, so a slot reused after the last save held the new vector while the saved
+  state still named the old point. The saved vector is now kept in a
+  `<collection>.meta.undo` file before its first overwrite, and the next open puts
+  it back, and rebuilds the graph of an HNSW or Vamana index. This covers a killed process, not a power loss.
+  A write that cannot keep the old vector (a full disk) is refused.
+- **A bulk build into an emptied mapped index no longer leaves its slots on the
+  free list**, where a later insert overwrote a built point. A bulk build into a
+  `PQDropVecs` index that has dropped its vectors is refused with
+  `ErrPQDropVecsReadOnly`, like an insert; it could panic or damage saved points.
+- **Named and multi-vector collections with `PQDropVecs` no longer lose points.**
+  An upsert they refused (`ErrPQDropVecsReadOnly`) had already deleted the old
+  vectors; a multi-vector document could reach the training threshold between two
+  of its tokens and be lost; and a log replay could lose acknowledged points.
+- **A multi-vector collection keeps all its settings across a restart.**
+  `PQDropVecs`, `OPQIters`, `FilterFirstRelativeBP` and the `IVFDrift*` settings
+  were not saved and silently went back to their defaults. Collections created by
+  an earlier release still lack them; recreate the collection to set them.
+
 ## v0.8.0 — 2026-12-31
 
 - **Agent memory survives a crash.** In `rostam-server mcp` with a data

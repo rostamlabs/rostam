@@ -181,18 +181,76 @@ func (w *wal) appendNamedSetPayloadStaged(id uint64, meta Metadata, keyExpires m
 // per-key deadlines (restorePayload, not SetPayload — replay must not recompute
 // now+ttl). A malformed record fails the replay with ErrLogDamaged and an
 // unknown tag with errUnknownWALRecord; a torn tail is cut by the framed core
-// (see replayFramed). A missing file replays nothing.
+// (see replayFramed). A missing file replays nothing. Spaces that drop their
+// float vectors are handled as in Collection.replayWAL.
 func replayNamedWAL(path string, nc *NamedCollection) error {
+	dropped := map[string]bool{}
+	for name, idx := range nc.indexes {
+		if takesNoInsert(idx) {
+			dropped[name] = true
+		}
+		defer holdVecDropOf(idx)()
+	}
+	skip, err := coveredRecords(path, len(dropped) > 0, func(rec []byte) bool { return namedInsertsInto(rec, dropped) })
+	if err != nil {
+		return err
+	}
 	return replayFramed(path, func(rec []byte) error {
-		return replayNamedRecord(rec, nc)
+		skip--
+		return replayNamedRecord(rec, nc, skip < 0)
 	})
 }
 
-// replayNamedRecord decodes one named record payload and re-applies it onto nc.
+// coveredRecords returns how many of a log's first records the checkpoint under
+// it covers because it holds an index that has dropped its float vectors: all up
+// to the last one isInsert reports as an insert into it (see
+// Collection.replayWAL). It is 0 when no index has (dropped is false).
+func coveredRecords(path string, dropped bool, isInsert func(rec []byte) bool) (covered int, err error) {
+	if !dropped {
+		return 0, nil
+	}
+	n := 0
+	err = replayFramed(path, func(rec []byte) error {
+		if n++; isInsert(rec) {
+			covered = n
+		}
+		return nil
+	})
+	return covered, err
+}
+
+// namedInsertsInto reports whether a named record inserts into one of spaces.
+func namedInsertsInto(rec []byte, spaces map[string]bool) bool {
+	r := bytes.NewReader(rec)
+	if t, err := r.ReadByte(); err != nil || namedWALRecType(t) != namedInsertRec {
+		return false
+	}
+	if _, err := r.Seek(16, io.SeekCurrent); err != nil { // id, ttl
+		return false
+	}
+	n, err := readU32(r)
+	for ; err == nil && n > 0; n-- {
+		var name string
+		var dim uint32
+		if name, err = readString(r); err != nil {
+			break
+		}
+		if spaces[name] {
+			return true
+		}
+		if dim, err = readU32(r); err == nil {
+			_, err = r.Seek(4*int64(dim), io.SeekCurrent)
+		}
+	}
+	return false
+}
+
+// replayNamedRecord decodes one named record payload and, if apply is set,
+// re-applies it onto nc: a record the checkpoint covers is still checked.
 // Returns errStopReplay on a malformed body, which replayFramed reports as
 // ErrLogDamaged (mirrors dense replayRecord). Apply errors from the mutators are swallowed —
 // replay is idempotent on top of the snapshot checkpoint.
-func replayNamedRecord(payload []byte, nc *NamedCollection) error {
+func replayNamedRecord(payload []byte, nc *NamedCollection, apply bool) error {
 	r := bytes.NewReader(payload)
 	t, err := r.ReadByte()
 	if err != nil {
@@ -204,7 +262,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		if err != nil {
 			return errStopReplay
 		}
-		_, _ = nc.Delete(id)
+		if apply {
+			_, _ = nc.Delete(id)
+		}
 		return nil
 	case namedSetPayloadRec:
 		id, err := readU64(r)
@@ -223,7 +283,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		if !ok {
 			return errStopReplay
 		}
-		nc.restorePayload(id, meta, ke, version) // verbatim version (NOT re-bumped)
+		if apply {
+			nc.restorePayload(id, meta, ke, version) // verbatim version (NOT re-bumped)
+		}
 		return nil
 	case namedInsertRec:
 		id, err := readU64(r)
@@ -278,6 +340,9 @@ func replayNamedRecord(payload []byte, nc *NamedCollection) error {
 		sparseVectors, ok := readNamedSparseVectors(r)
 		if !ok {
 			return errStopReplay
+		}
+		if !apply {
+			return nil
 		}
 		// RestoreInsert sets the version VERBATIM (NOT re-bumped); a 0 version (an old
 		// record predating the version block) defaults a fresh insert to 1.

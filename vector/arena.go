@@ -79,6 +79,7 @@ type arena struct {
 	// are not resident in heap memory; only the codes above stay in RAM.
 	mmapF      *os.File
 	mmapRegion []byte
+	undo       *undoLog // saved vectors of reused slots, see undo.go; nil = no sidecar
 
 	// poisoned marks a TERMINAL failure of an mmap slab growth. growVecMmap unmaps
 	// the old view BEFORE it truncates and remaps; a grow that fails there now FIRST
@@ -216,9 +217,18 @@ func (a *arena) Reserve(n int) error {
 	if a.mmapF == nil && len(a.vecs) != 0 {
 		return ErrReserveNonEmpty
 	}
+	if a.vecsDropped {
+		return ErrPQDropVecsReadOnly // emptied or not, it stores no vectors
+	}
+	// An emptied mmap-backed arena still has its old slots, all free: the build
+	// overwrites them, and takes them off the free list.
+	if err := a.keepAllSaved(); err != nil {
+		return err
+	}
 	if err := a.growVecs(n * a.dim); err != nil {
 		return err
 	}
+	a.free = nil
 	a.vecs = a.vecs[:n*a.dim]
 	a.expires = make([]uint64, n)
 	a.versions = make([]uint64, n)
@@ -621,6 +631,7 @@ func (a *arena) growCodes(needBytes int) {
 // and/or the mmap. Idempotent, and a no-op for a heap-backed arena that never
 // grew past the reservation threshold.
 func (a *arena) Close() error {
+	a.stopUndo()
 	if a.codesRes != nil {
 		a.releaseCodesBacking() // same chokepoint as every other discard site
 		a.codes = nil
